@@ -654,7 +654,6 @@ static int get_capabilities(void *xattr_addr, u64 xattr_size, char **cap_str)
 			continue;
 
 		if (memcmp(entry->e_name, "capability", len) == 0) {
-			char *value = entry->e_name + len;
 			size_t value_len = le16_to_cpu(entry->e_value_size);
 
 			/* Capability format: version (1 byte) + data
@@ -662,7 +661,6 @@ static int get_capabilities(void *xattr_addr, u64 xattr_size, char **cap_str)
 			 */
 			if (value_len > 0) {
 				/* Skip version byte and hex dump the rest */
-				uint32_t cap = 0;
 				if (value_len >= 5) {
 					/* POSIX capability format: version + data */
 					/* For simplicity, just indicate presence */
@@ -1037,7 +1035,6 @@ static int process_directory_entry(struct f2fs_sb_info *sbi, nid_t dir_ino,
 	void *xattr_addr = NULL;
 	char *selinux_ctx = NULL;
 	char *cap_str = NULL;
-	FILE *fc_fp = NULL;
 
 	/* Skip . and .. */
 	if (name_len == 1 && filename[0] == '.')
