@@ -60,6 +60,7 @@ struct ext_config {
 	char *output_dir;
 	char *file_contexts_path;
 	char *fs_config_path;
+	char *mount_point;          /* Mount point path (e.g., "/" or "/system") */
 	char *prefix_to_strip;
 	int debug_level;
 };
@@ -262,6 +263,79 @@ static const char *strip_prefix(const char *path)
 		return path + prefix_len;
 	}
 	return path;
+}
+
+/**
+ * Convert extraction path to mount-point-relative path for file_contexts and fs_config
+ *
+ * For example:
+ *   output_dir = "./system", mount_point = "/system"
+ *   extraction_path = "./system/app/Base.apk"
+ *   result = "/system/app/Base.apk"
+ *
+ * Or for system-as-root:
+ *   output_dir = "./system", mount_point = "/"
+ *   extraction_path = "./system/app/Base.apk"
+ *   result = "/app/Base.apk"
+ */
+static char *get_mount_point_path(const char *extraction_path)
+{
+	char *result = NULL;
+
+	if (!extraction_path)
+		return NULL;
+
+	/* Strip output_dir prefix to get relative path */
+	const char *relative_path = extraction_path;
+	if (ext_cfg.output_dir) {
+		size_t output_dir_len = strlen(ext_cfg.output_dir);
+		size_t path_len = strlen(extraction_path);
+
+		if (path_len >= output_dir_len &&
+		    strncmp(extraction_path, ext_cfg.output_dir, output_dir_len) == 0) {
+			relative_path = extraction_path + output_dir_len;
+
+			/* Skip the separator if output_dir didn't end with / and there's more path */
+			if (*relative_path == '/' && output_dir_len > 0 &&
+			    ext_cfg.output_dir[output_dir_len - 1] != '/') {
+				relative_path++;
+			}
+		}
+	}
+
+	/* Build result: ensure it starts with / */
+	if (*relative_path == '/') {
+		result = strdup(relative_path);
+	} else if (*relative_path == '\0') {
+		/* relative_path is empty, means extraction_path == output_dir (root directory) */
+		result = strdup("/");
+	} else {
+		if (asprintf(&result, "/%s", relative_path) == -1)
+			return NULL;
+	}
+
+	if (!result)
+		return NULL;
+
+	/* Prepend mount_point if it's not "/" */
+	if (ext_cfg.mount_point && strcmp(ext_cfg.mount_point, "/") != 0) {
+		char *with_mount_point = NULL;
+		if (asprintf(&with_mount_point, "%s%s", ext_cfg.mount_point, result) == -1) {
+			free(result);
+			return NULL;
+		}
+		free(result);
+		result = with_mount_point;
+	}
+
+	/* Normalize: remove trailing slashes */
+	size_t len = strlen(result);
+	while (len > 1 && result[len - 1] == '/') {
+		result[len - 1] = '\0';
+		len--;
+	}
+
+	return result;
 }
 
 /**
@@ -1028,19 +1102,51 @@ static int process_directory_entry(struct f2fs_sb_info *sbi, nid_t dir_ino,
 	}
 	fprintf(stderr, "DEBUG: process_directory_entry: xattrs done\n");
 
-	/* Add to file contexts list */
-	add_file_context(path, selinux_ctx);
+	/* Convert extraction path to mount-point-relative path for config files */
+	char *config_path = get_mount_point_path(path);
+	int is_root_for_system_as_root = 0;
 
-	/* Write fs_config entry */
-	if (ext_cfg.fs_config_path) {
-		FILE *fs_fp = fopen(ext_cfg.fs_config_path, "a");
-		if (fs_fp) {
-			write_fs_config_entry(fs_fp, path,
-				le32_to_cpu(inode->i_uid),
-				le32_to_cpu(inode->i_gid),
-				mode,
-				cap_str);
-			fclose(fs_fp);
+	if (config_path) {
+		/* Handle rootfs context for root directory when mount_point is "/" */
+		if (strcmp(config_path, "/") == 0 && ext_cfg.mount_point && strcmp(ext_cfg.mount_point, "/") == 0) {
+			/* Root directory on system-as-root should have rootfs context */
+			free(selinux_ctx);
+			selinux_ctx = strdup("u:object_r:rootfs:s0");
+			is_root_for_system_as_root = 1;
+		}
+
+		/* Add to file contexts list */
+		add_file_context(config_path, selinux_ctx);
+
+		/* Write fs_config entry */
+		if (ext_cfg.fs_config_path) {
+			FILE *fs_fp = fopen(ext_cfg.fs_config_path, "a");
+			if (fs_fp) {
+				uid_t write_uid = is_root_for_system_as_root ? 0 : le32_to_cpu(inode->i_uid);
+				gid_t write_gid = is_root_for_system_as_root ? 0 : le32_to_cpu(inode->i_gid);
+				mode_t write_mode = is_root_for_system_as_root ? 0755 : mode;
+				write_fs_config_entry(fs_fp, config_path,
+					write_uid,
+					write_gid,
+					write_mode,
+					cap_str);
+				fclose(fs_fp);
+			}
+		}
+		free(config_path);
+	} else {
+		/* Fallback: use original path */
+		add_file_context(path, selinux_ctx);
+		if (ext_cfg.fs_config_path) {
+			FILE *fs_fp = fopen(ext_cfg.fs_config_path, "a");
+			if (fs_fp) {
+				write_fs_config_entry(fs_fp, path,
+					le32_to_cpu(inode->i_uid),
+					le32_to_cpu(inode->i_gid),
+					mode,
+					cap_str);
+				fclose(fs_fp);
+			}
 		}
 	}
 
@@ -1262,7 +1368,13 @@ out:
 static int extract_root(struct f2fs_sb_info *sbi)
 {
 	nid_t root_ino = F2FS_ROOT_INO(sbi);
-	const char *root_path = "/";
+	struct f2fs_node *node_blk = NULL;
+	struct node_info ni;
+	char *selinux_ctx = NULL;
+	char *cap_str = NULL;
+	char *config_path = NULL;
+	int ret = 0;
+	u64 xattr_size = 0;
 
 	fprintf(stderr, "DEBUG: extract_root called, root_ino=%u\n", root_ino);
 	EXTRACT_DBG(1, "Extracting root filesystem from ino %u\n", root_ino);
@@ -1270,8 +1382,70 @@ static int extract_root(struct f2fs_sb_info *sbi)
 	/* Create root directory in output */
 	create_extracted_dir(ext_cfg.output_dir, 0755, 0, 0);
 
-	/* Extract root directory */
-	return extract_directory(sbi, root_ino, ext_cfg.output_dir);
+	/* Read root inode for metadata */
+	node_blk = calloc(F2FS_BLKSIZE, 1);
+	if (!node_blk) {
+		ret = -ENOMEM;
+		goto out;
+	}
+
+	get_node_info(sbi, root_ino, &ni);
+	ret = dev_read_block(node_blk, ni.blk_addr);
+	if (ret < 0) {
+		EXTRACT_DBG(0, "Failed to read root inode block: %s\n", strerror(errno));
+		goto out;
+	}
+
+	/* Get SELinux context and capabilities from xattrs */
+	void *xattr_addr = read_all_xattrs_wrapper(sbi, node_blk, &xattr_size);
+	if (xattr_addr) {
+		get_selinux_context(xattr_addr, xattr_size, &selinux_ctx);
+		get_capabilities(xattr_addr, xattr_size, &cap_str);
+	}
+
+	/* Write root entry to file_contexts and fs_config */
+	config_path = get_mount_point_path(ext_cfg.output_dir);
+	if (config_path) {
+		/* Handle rootfs context for system-as-root */
+		if (strcmp(config_path, "/") == 0 && ext_cfg.mount_point &&
+		    strcmp(ext_cfg.mount_point, "/") == 0) {
+			free(selinux_ctx);
+			selinux_ctx = strdup("u:object_r:rootfs:s0");
+		}
+
+		/* Write to file_contexts */
+		add_file_context(config_path, selinux_ctx);
+
+		/* Write to fs_config */
+		if (ext_cfg.fs_config_path) {
+			FILE *fs_fp = fopen(ext_cfg.fs_config_path, "a");
+			if (fs_fp) {
+				if (strcmp(config_path, "/") == 0 && ext_cfg.mount_point &&
+				    strcmp(ext_cfg.mount_point, "/") == 0) {
+					/* system-as-root: use fixed values */
+					write_fs_config_entry(fs_fp, config_path, 0, 0, 0755, cap_str);
+				} else {
+					/* Regular: use values from inode */
+					write_fs_config_entry(fs_fp, config_path,
+						le32_to_cpu(node_blk->i.i_uid),
+						le32_to_cpu(node_blk->i.i_gid),
+						le16_to_cpu(node_blk->i.i_mode),
+						cap_str);
+				}
+				fclose(fs_fp);
+			}
+		}
+		free(config_path);
+	}
+
+	/* Extract root directory contents */
+	ret = extract_directory(sbi, root_ino, ext_cfg.output_dir);
+
+out:
+	free(selinux_ctx);
+	free(cap_str);
+	free(node_blk);
+	return ret;
 }
 
 /**
@@ -1284,12 +1458,16 @@ static void print_usage(const char *prog)
 	printf("  -o, --output-dir <dir>    Output directory for extracted files (required)\n");
 	printf("  -f, --file-contexts <file> Output file for file_contexts (required)\n");
 	printf("  -c, --fs-config <file>    Output file for fs_config (required)\n");
+	printf("  -m, --mount-point <path>  Mount point path (e.g., / or /system) for config files\n");
 	printf("  -p, --prefix <path>       Prefix path to strip from paths in config files\n");
 	printf("  -d, --debug <level>       Debug level (default: 0)\n");
 	printf("  -V, --version             Show version\n");
 	printf("  -h, --help                Show help\n");
-	printf("\nExample:\n");
-	printf("  %s -o /tmp/extracted -f file_contexts -c fs_config image.file\n", prog);
+	printf("\nExamples:\n");
+	printf("  # Extract system-as-root image:\n");
+	printf("  %s -o /tmp/system -f file_contexts -c fs_config -m / system.img\n", prog);
+	printf("  # Extract regular system partition:\n");
+	printf("  %s -o /tmp/system -f file_contexts -c fs_config -m /system system.img\n", prog);
 }
 
 /**
@@ -1310,6 +1488,7 @@ static int parse_args(int argc, char *argv[])
 		{ "output-dir",      required_argument, 0, 'o' },
 		{ "file-contexts",   required_argument, 0, 'f' },
 		{ "fs-config",       required_argument, 0, 'c' },
+		{ "mount-point",     required_argument, 0, 'm' },
 		{ "prefix",          required_argument, 0, 'p' },
 		{ "debug",           required_argument, 0, 'd' },
 		{ "version",         no_argument,       0, 'V' },
@@ -1317,7 +1496,7 @@ static int parse_args(int argc, char *argv[])
 		{ 0, 0, 0, 0 }
 	};
 
-	while ((opt = getopt_long(argc, argv, "o:f:c:p:d:Vh", long_options, NULL)) != -1) {
+	while ((opt = getopt_long(argc, argv, "o:f:c:m:p:d:Vh", long_options, NULL)) != -1) {
 		switch (opt) {
 		case 'o':
 			ext_cfg.output_dir = optarg;
@@ -1327,6 +1506,9 @@ static int parse_args(int argc, char *argv[])
 			break;
 		case 'c':
 			ext_cfg.fs_config_path = optarg;
+			break;
+		case 'm':
+			ext_cfg.mount_point = optarg;
 			break;
 		case 'p':
 			ext_cfg.prefix_to_strip = optarg;
