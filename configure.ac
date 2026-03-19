@@ -266,6 +266,7 @@ AC_CONFIG_FILES([
 	fsck/Makefile
 	tools/Makefile
 	tools/f2fs_io/Makefile
+	tools/f2fs_extractor/Makefile
 ])
 
 AC_CHECK_MEMBER([struct blk_zone.capacity],
