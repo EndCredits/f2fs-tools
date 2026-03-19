@@ -7,7 +7,11 @@ AM_CFLAGS = -Wall -D_FILE_OFFSET_BITS=64
 sbin_PROGRAMS = f2fs_extractor
 
 f2fs_extractor_SOURCES = f2fs_extractor.c
-f2fs_extractor_LDADD = ${libuuid_LIBS} ${liblz4_LIBS} ${libcap_LIBS} ${libselinux_LIBS} \
+f2fs_extractor_LDADD = \
+	${libuuid_LIBS} \
+	${liblz4_LIBS} \
+	${libcap_LIBS} \
+	${libselinux_LIBS} \
 	$(top_builddir)/lib/libf2fs.la \
 	$(top_builddir)/fsck/fsck.o \
 	$(top_builddir)/fsck/node.o \

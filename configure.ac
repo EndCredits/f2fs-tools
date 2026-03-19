@@ -125,6 +125,24 @@ AC_CHECK_LIB([uuid], [uuid_clear],
 		[Define if you have libuuid])
 	], [], [])
 
+AC_ARG_WITH([libcap],
+	[AS_HELP_STRING([--without-libcap],
+	  [Ignore presence of libcap and disable capability support])],
+	[],
+	[with_libcap=check])
+
+AS_IF([test "x$with_libcap" != xno],
+	[AC_CHECK_LIB([cap], [cap_to_text],
+		[AC_SUBST([libcap_LIBS], ["-lcap"])
+			AC_DEFINE([HAVE_LIBCAP], [1],
+			[Define if you have libcap])
+		],
+		[if test "x$with_libcap" != xcheck; then
+			AC_MSG_FAILURE(
+				[--with-libcap was given, but test for libcap failed])
+		fi
+	], -lcap)])
+
 AC_CHECK_LIB([winpthread], [clock_gettime],
 	[AC_SUBST([libwinpthread_LIBS], ["-lwinpthread"])
 		AC_DEFINE([HAVE_LIBWINPTHREAD], [1],
